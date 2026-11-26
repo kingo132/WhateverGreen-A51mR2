@@ -9,6 +9,7 @@
 #include "kern_weg.hpp"
 #include "kern_unfair_verify.hpp"
 #include "kern_unfair_avc.hpp"
+#include "kern_unfair_h264v2.hpp"
 #include "kern_unfair_drm.hpp"
 #include <libkern/crypto/sha2.h>
 
@@ -30,6 +31,8 @@ static KernelPatcher::KextInfo drmFramebuffer { "com.apple.kext.AMDRadeonX6000Fr
 uint32_t drmLogCount {0};
 UnfairVerify::ScratchPool verifyScratch;
 uint32_t verifyLogCount {0};
+uint32_t h264v2PatchLogCount {0};
+uint32_t h264v2VerifyLogCount {0};
 uint32_t avcPatchLogCount {0};
 uint32_t avcVerifyLogCount {0};
 }
@@ -51,7 +54,8 @@ int UNFAIR::vnopVerify(vnode *vp, off_t offset, uint8_t *buf, size_t size,
 	// observed in this kernel is supported, never a block-size query.
 	if (!vp || !buf ||
 		(offset != static_cast<off_t>(UnfairVerify::BlockOffset) &&
-		 !(callbackUNFAIR->avcEnabled && offset == static_cast<off_t>(UnfairAVC::BlockOffset))) ||
+		 !(callbackUNFAIR->avcEnabled && offset == static_cast<off_t>(UnfairAVC::BlockOffset)) &&
+		 !(callbackUNFAIR->h264v2Enabled && offset == static_cast<off_t>(UnfairH264V2::BlockOffset))) ||
 		size != UnfairVerify::BlockSize || !blockSize || verifyContext || flags || context || kind)
 		return original(buf);
 	char path[PATH_MAX];
@@ -59,6 +63,12 @@ int UNFAIR::vnopVerify(vnode *vp, off_t offset, uint8_t *buf, size_t size,
 	if (vn_getpath(vp, path, &pathlen))
 		return original(buf);
 	bool usedCopy;
+    if (callbackUNFAIR->h264v2Enabled && UnfairH264V2::eligible(path, static_cast<uint64_t>(offset), size, flags, true)) {
+        int result = UnfairH264V2::verify(verifyScratch, true, buf, hashBytes, original, usedCopy);
+        if (usedCopy && __atomic_fetch_add(&h264v2VerifyLogCount, 1, __ATOMIC_RELAXED) < 8)
+            SYSLOG("unfair", "A51m H264 v2 verification copy: original verifier returned %d", result);
+        return result;
+    }
 	if (callbackUNFAIR->avcEnabled && UnfairAVC::eligible(path, static_cast<uint64_t>(offset), size, flags, true)) {
 		int result = UnfairAVC::verify(verifyScratch, true, buf, hashBytes, original, usedCopy);
 		if (usedCopy && __atomic_fetch_add(&avcVerifyLogCount, 1, __ATOMIC_RELAXED) < 8)
@@ -103,6 +113,17 @@ void UNFAIR::csValidatePage(vnode *vp, memory_object_t pager, memory_object_offs
 	char path[PATH_MAX];
 	int pathlen = PATH_MAX;
 	if (vn_getpath(vp, path, &pathlen) == 0) {
+        if (callbackUNFAIR->h264v2Enabled && validated_p && *validated_p && tainted_p && !*tainted_p) {
+            if (UnfairH264V2::attestHeader(path, page_offset, static_cast<const uint8_t *>(data), PAGE_SIZE, hashBytes)) {
+                if (__atomic_exchange_n(&callbackUNFAIR->h264v2HeaderVerified, 1, __ATOMIC_RELEASE) == 0)
+                    SYSLOG("unfair", "A51m H264 v2 AppleGVA header fingerprint verified");
+            }
+            if (UnfairH264V2::patchPage(true,
+                __atomic_load_n(&callbackUNFAIR->h264v2HeaderVerified, __ATOMIC_ACQUIRE) != 0,
+                true, path, page_offset, static_cast<uint8_t *>(const_cast<void *>(data)), PAGE_SIZE, hashBytes) &&
+                __atomic_fetch_add(&h264v2PatchLogCount, 1, __ATOMIC_RELAXED) < 8)
+                SYSLOG("unfair", "A51m H264 parsed-structure v2 compatibility applied");
+        }
 		// The new AVC policy is enabled only after the exact-copy verifier is
 		// installed. Header and data pages each need an independent fingerprint.
 		if (callbackUNFAIR->avcEnabled && validated_p && *validated_p && tainted_p && !*tainted_p) {
@@ -206,6 +227,22 @@ void UNFAIR::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 		else
 			SYSLOG("unfair", "A51m AVC policy disabled: requires exact Dell 5700M, Darwin 25.6, unfairgva=4 and active verify-copy hook");
 	}
+
+    if (checkKernelArgument("-unfairgvah264v2")) {
+        uint32_t vendor=0, device=0, subVendor=0, subDevice=0, intelVendor=0;
+        if (info->videoExternal.size() == 1) {
+            auto gpu=info->videoExternal[0].video;
+            WIOKit::getOSDataValue(gpu,"vendor-id",vendor);
+            WIOKit::getOSDataValue(gpu,"device-id",device);
+            WIOKit::getOSDataValue(gpu,"subsystem-vendor-id",subVendor);
+            WIOKit::getOSDataValue(gpu,"subsystem-id",subDevice);
+        }
+        if (info->videoBuiltin) WIOKit::getOSDataValue(info->videoBuiltin,"vendor-id",intelVendor);
+        h264v2Enabled=verificationReady && unfairGva == 4 && intelVendor == 0x8086 &&
+            getKernelVersion() == KernelVersion::Tahoe && getKernelMinorVersion() == 6 &&
+            UnfairH264V2::deviceEligible(info->videoExternal.size(),vendor,device,subVendor,subDevice);
+        SYSLOG("unfair", "A51m H264 v2 policy %s; exact AppleGVA attestation still required", h264v2Enabled ? "eligible" : "disabled");
+    }
 
     if (drmRequested) {
         uint32_t vendor=0, device=0, subVendor=0, subDevice=0, builtin=0, legacyBacklight=0;

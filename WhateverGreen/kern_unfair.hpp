@@ -64,6 +64,8 @@ private:
 
 	bool verificationReady {false};
 	bool avcEnabled {false};
+	bool h264v2Enabled {false};
+	uint32_t h264v2HeaderVerified {0};
     bool drmRequested {false};
     bool drmEnabled {false};
     mach_vm_address_t orgDrmGetFeature {0};

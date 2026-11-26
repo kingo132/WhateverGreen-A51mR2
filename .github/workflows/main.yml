@@ -20,6 +20,10 @@ jobs:
           build/tests/unfair_avc
           clang++ -std=c++14 -O1 -Wall -Wextra -Werror -Wno-deprecated-declarations -pthread -fsanitize=undefined Tests/unfair_drm.cpp -o build/tests/unfair_drm
           build/tests/unfair_drm
+      - name: H.264 structure compatibility policy
+        run: |
+          clang++ -std=c++14 -O1 -Wall -Wextra -Werror -Wno-deprecated-declarations -pthread -fsanitize=undefined Tests/unfair_h264v2.cpp -o build/tests/unfair_h264v2
+          build/tests/unfair_h264v2
       - name: Pinned Debug and Release builds
         run: bash Scripts/build-a51m.sh
       - uses: actions/upload-artifact@v4
