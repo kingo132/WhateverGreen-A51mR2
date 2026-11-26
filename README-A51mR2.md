@@ -7,8 +7,8 @@ retaining the upstream Git history and BSD license. The owner's existing
 Baseline: upstream **1.7.1**, commit `0762cecc2a70054cd4dc3cf4d08979aca6acd9bb`.
 Use `git rev-parse 1.7.1^{commit}` to resolve the exact upstream tag in this repository.
 
-The A51m R2 reference machine's loaded WhateverGreen UUID is
-`1EAB6DC3-887F-37A7-82BB-F86E987ED5A3`. Its EFI executable is byte-for-byte identical
+The A51m R2 reference machine's pre-experiment WhateverGreen UUID was
+`1EAB6DC3-887F-37A7-82BB-F86E987ED5A3`. That original EFI executable was byte-for-byte identical
 to the official 1.7.1 RELEASE archive, SHA-256:
 `17944705056d6d929661da2b60dd859e753228aad3ea96a3e8d0d803bc30bd45`.
 This identifies the deployed artifact, not a historical local compilation directory.
