@@ -1,5 +1,9 @@
 # A51m R2 H.264 hardware decode limits (2026-11-26)
 
+This document records the initial investigation at commit `5ad370e`. The later
+scoped implementation and deployment procedure are documented in
+[A51mR2-AVC-Fix.md](A51mR2-AVC-Fix.md).
+
 ## Finding
 
 With `unfairgva=4` and the existing opt-in APFS experiment enabled, macOS 25G342

@@ -8,6 +8,7 @@
 #include "kern_unfair.hpp"
 #include "kern_weg.hpp"
 #include "kern_unfair_verify.hpp"
+#include "kern_unfair_avc.hpp"
 #include <libkern/crypto/sha2.h>
 
 #include <IOKit/IOService.h>
@@ -25,6 +26,15 @@ UNFAIR *UNFAIR::callbackUNFAIR;
 namespace {
 UnfairVerify::ScratchPool verifyScratch;
 uint32_t verifyLogCount {0};
+uint32_t avcPatchLogCount {0};
+uint32_t avcVerifyLogCount {0};
+}
+
+void UNFAIR::hashBytes(const uint8_t *bytes, size_t length, uint8_t *digest) {
+	SHA256_CTX ctx;
+	FunctionCast(SHA256_Init, callbackUNFAIR->sha256Init)(&ctx);
+	FunctionCast(SHA256_Update, callbackUNFAIR->sha256Update)(&ctx, bytes, length);
+	FunctionCast(SHA256_Final, callbackUNFAIR->sha256Final)(digest, &ctx);
 }
 
 int UNFAIR::vnopVerify(vnode *vp, off_t offset, uint8_t *buf, size_t size,
@@ -35,23 +45,25 @@ int UNFAIR::vnopVerify(vnode *vp, off_t offset, uint8_t *buf, size_t size,
 	};
 	// Fast reject before vn_getpath. Only the decmpfs non-context data call
 	// observed in this kernel is supported, never a block-size query.
-	if (!vp || !buf || offset != static_cast<off_t>(UnfairVerify::BlockOffset) ||
+	if (!vp || !buf ||
+		(offset != static_cast<off_t>(UnfairVerify::BlockOffset) &&
+		 !(callbackUNFAIR->avcEnabled && offset == static_cast<off_t>(UnfairAVC::BlockOffset))) ||
 		size != UnfairVerify::BlockSize || !blockSize || verifyContext || flags || context || kind)
 		return original(buf);
 	char path[PATH_MAX];
 	int pathlen = sizeof(path);
 	if (vn_getpath(vp, path, &pathlen))
 		return original(buf);
-	auto hash = [](const uint8_t *bytes, size_t length, uint8_t *digest) {
-		SHA256_CTX ctx;
-		FunctionCast(SHA256_Init, callbackUNFAIR->sha256Init)(&ctx);
-		FunctionCast(SHA256_Update, callbackUNFAIR->sha256Update)(&ctx, bytes, length);
-		FunctionCast(SHA256_Final, callbackUNFAIR->sha256Final)(digest, &ctx);
-	};
 	bool usedCopy;
+	if (callbackUNFAIR->avcEnabled && UnfairAVC::eligible(path, static_cast<uint64_t>(offset), size, flags, true)) {
+		int result = UnfairAVC::verify(verifyScratch, true, buf, hashBytes, original, usedCopy);
+		if (usedCopy && __atomic_fetch_add(&avcVerifyLogCount, 1, __ATOMIC_RELAXED) < 8)
+			SYSLOG("unfair", "A51m AVC verification copy: original verifier returned %d", result);
+		return result;
+	}
 	int result = UnfairVerify::verify(verifyScratch,
 		UnfairVerify::eligible(path, static_cast<uint64_t>(offset), size, flags, true),
-		buf, hash, original, usedCopy);
+		buf, hashBytes, original, usedCopy);
 	if (usedCopy && __atomic_fetch_add(&verifyLogCount, 1, __ATOMIC_RELAXED) < 8)
 		SYSLOG("unfair", "A51m verify-copy experiment: original verifier returned %d", result);
 	return result;
@@ -77,6 +89,19 @@ void UNFAIR::csValidatePage(vnode *vp, memory_object_t pager, memory_object_offs
 	char path[PATH_MAX];
 	int pathlen = PATH_MAX;
 	if (vn_getpath(vp, path, &pathlen) == 0) {
+		// The new AVC policy is enabled only after the exact-copy verifier is
+		// installed. Header and data pages each need an independent fingerprint.
+		if (callbackUNFAIR->avcEnabled && validated_p && *validated_p && tainted_p && !*tainted_p) {
+			if (UnfairAVC::attestHeader(path, page_offset, static_cast<const uint8_t *>(data), PAGE_SIZE, hashBytes)) {
+				if (__atomic_exchange_n(&callbackUNFAIR->avcHeaderVerified, 1, __ATOMIC_RELEASE) == 0)
+					SYSLOG("unfair", "A51m AVC driver header fingerprint verified");
+			}
+			if (UnfairAVC::patchPage(true,
+				__atomic_load_n(&callbackUNFAIR->avcHeaderVerified, __ATOMIC_ACQUIRE) != 0,
+				true, path, page_offset, static_cast<uint8_t *>(const_cast<void *>(data)), PAGE_SIZE, hashBytes) &&
+				__atomic_fetch_add(&avcPatchLogCount, 1, __ATOMIC_RELAXED) < 8)
+				SYSLOG("unfair", "A51m AVC limits applied: height 2560, area 9830400");
+		}
 		//DBGLOG("unfair", "csValidatePage %s", path);
 
 		if ((callbackUNFAIR->unfairGva & UnfairDyldSharedCache) != 0 && UserPatcher::matchSharedCachePath(path)) {
@@ -138,15 +163,34 @@ void UNFAIR::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 			patcher.clearError();
 			KernelPatcher::RouteRequest route("_VNOP_VERIFY", vnopVerify, orgVnopVerify);
 			if (sha256Init && sha256Update && sha256Final &&
-				patcher.routeMultipleLong(KernelPatcher::KernelID, &route, 1))
+				patcher.routeMultipleLong(KernelPatcher::KernelID, &route, 1)) {
+				verificationReady = true;
 				SYSLOG("unfair", "A51m verify-copy experiment armed (25G342 block fingerprint)");
-			else {
+			} else {
 				SYSLOG("unfair", "A51m verify-copy experiment unavailable; original behavior retained");
 				patcher.clearError();
 			}
 		} else {
 			SYSLOG("unfair", "A51m verify-copy experiment requires Darwin 25.6 and unfairgva=4");
 		}
+	}
+
+	if (checkKernelArgument("-unfairgvaavcfix")) {
+		uint32_t vendor=0, device=0, subVendor=0, subDevice=0;
+		if (info->videoExternal.size() == 1) {
+			auto gpu = info->videoExternal[0].video;
+			WIOKit::getOSDataValue(gpu, "vendor-id", vendor);
+			WIOKit::getOSDataValue(gpu, "device-id", device);
+			WIOKit::getOSDataValue(gpu, "subsystem-vendor-id", subVendor);
+			WIOKit::getOSDataValue(gpu, "subsystem-id", subDevice);
+		}
+		avcEnabled = verificationReady && unfairGva == UnfairCustomAppleGvaBoardId &&
+			getKernelVersion() == KernelVersion::Tahoe && getKernelMinorVersion() == 6 &&
+			UnfairAVC::deviceEligible(info->videoExternal.size(), vendor, device, subVendor, subDevice);
+		if (avcEnabled)
+			SYSLOG("unfair", "A51m AVC policy armed; waiting for exact 25G342 driver pages");
+		else
+			SYSLOG("unfair", "A51m AVC policy disabled: requires exact Dell 5700M, Darwin 25.6, unfairgva=4 and active verify-copy hook");
 	}
 
 	if ((unfairGva & UnfairCustomAppleGvaBoardId) != 0) {

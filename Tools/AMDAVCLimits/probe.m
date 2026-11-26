@@ -23,6 +23,17 @@ static void output(void *ref, void *src, OSStatus status, VTDecodeInfoFlags flag
         }
     }
 }
+// Zero-sample markers are not decodable video frames (including at EOF).
+static CMSampleBufferRef nextVideoSample(AVAssetReaderTrackOutput *packets) {
+    for(int i=0;i<1024;i++) {
+        CMSampleBufferRef sample=[packets copyNextSampleBuffer];
+        if(!sample)return NULL;
+        CMFormatDescriptionRef format=CMSampleBufferGetFormatDescription(sample);
+        if(CMSampleBufferGetNumSamples(sample)>0 && format && CMFormatDescriptionGetMediaType(format)==kCMMediaType_Video)return sample;
+        CFRelease(sample);
+    }
+    return NULL;
+}
 int main(int argc,const char **argv) { @autoreleasepool {
     if(argc<2)return 2;
     dumpPath=getenv("VT_PROBE_DUMP");
@@ -39,16 +50,9 @@ int main(int argc,const char **argv) { @autoreleasepool {
     AVAssetReaderTrackOutput *packets=[[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:nil];
     [reader addOutput:packets];
     if(![reader startReading]){fprintf(stderr,"Reader: %s\n",reader.error.description.UTF8String);return 4;}
-    CMSampleBufferRef sample=[packets copyNextSampleBuffer];
-    if(!sample)return 5;
+    CMSampleBufferRef sample=nextVideoSample(packets);
+    if(!sample){fprintf(stderr,"No compressed video samples: %s\n",reader.error.description.UTF8String);return 5;}
     CMVideoFormatDescriptionRef format=CMSampleBufferGetFormatDescription(sample);
-    int skipped=0;
-    while(sample && (!format || CMFormatDescriptionGetMediaType(format)!=kCMMediaType_Video) && skipped<100) {
-        printf("skip marker: samples=%ld format=%p\n",(long)CMSampleBufferGetNumSamples(sample),format);
-        CFRelease(sample);sample=[packets copyNextSampleBuffer];skipped++;
-        format=sample?CMSampleBufferGetFormatDescription(sample):NULL;
-    }
-    if(!sample || !format) {fprintf(stderr,"No video format after %d samples: %s\n",skipped,reader.error.description.UTF8String);return 8;}
     CMVideoDimensions dim=CMVideoFormatDescriptionGetDimensions(format);
     NSMutableDictionary *spec=[@{(__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:@YES,
                          (__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:@(require)} mutableCopy];
@@ -75,12 +79,14 @@ int main(int argc,const char **argv) { @autoreleasepool {
         CFRelease(sample);sample=NULL;sent++;
         if(status){printf("decodeStatus=%d\n",status);break;}
         if(sent%30==0)VTDecompressionSessionWaitForAsynchronousFrames(session);
-        if(sent<frameLimit)sample=[packets copyNextSampleBuffer];
+        if(sent<frameLimit)sample=nextVideoSample(packets);
     } while(sample);
     OSStatus finish=VTDecompressionSessionFinishDelayedFrames(session);
     OSStatus wait=VTDecompressionSessionWaitForAsynchronousFrames(session);
     printf("submitted=%d outputFrames=%d callbackErrors=%d finish=%d wait=%d\n",sent,atomic_load(&frames),atomic_load(&errors),finish,wait);
     if(getenv("VT_PROBE_HOLD")) {printf("hold pid=%d\n",getpid());fflush(stdout);sleep(12);}
+    BOOL readerFailed=reader.status==AVAssetReaderStatusFailed;
+    if(readerFailed)fprintf(stderr,"Reader failed: %s\n",reader.error.description.UTF8String);
     VTDecompressionSessionInvalidate(session);CFRelease(session);[reader cancelReading];
-    return status || finish || wait || atomic_load(&errors) || atomic_load(&frames)==0 ? 7 : 0;
+    return readerFailed || status || finish || wait || atomic_load(&errors) || atomic_load(&frames)==0 ? 7 : 0;
 }}

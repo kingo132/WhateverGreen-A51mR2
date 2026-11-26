@@ -40,3 +40,20 @@ not patch executable code or the shared cache. `VT_CAP_TRACE` selects the JSONL
 output. Do not inject these diagnostics into other applications or system services.
 
 See `Manual/A51mR2-AVC-Limits.md` for observed results and remaining validation.
+
+## Exact production-policy experiment
+
+`trace_cap_page.py` replaces the separate heap-capability experiment for testing
+`kern_unfair_avc.hpp`. Its debugger callback checks the module UUID, full header
+and full capability-page hashes, then changes the two production bytes only in
+the probe's private address space. Use the same isolated in-process decoding
+setup above and import this module instead. `AVC_TRACE` selects the JSONL log.
+`preview-probe.m` exercises AVAssetImageGenerator at three positions; link it with
+Foundation, AVFoundation, CoreGraphics and CoreMedia. `vt-observer.c` is an optional
+DYLD interposer for a disposable test process; it only logs hardware-decode
+properties after session creation. For shared-cache internal calls that bypass
+interposition, `observe_decode.py` queries the same read-only property at the
+first decode call of each session in the debugger-owned process. It is not part of the shipped kext or app.
+
+These diagnostics do not validate EFI boot activation. See
+`Manual/A51mR2-AVC-Fix.md` for the required post-boot checks.

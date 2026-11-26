@@ -19,6 +19,8 @@ continues to own that function.
 
 ## Branches and builds
 
+- `fix/amd-avc-limits-20261126`: device/version-scoped AVC capability extension;
+  see `Manual/A51mR2-AVC-Fix.md` for the pre-reboot evidence and boot acceptance.
 - `main`: upstream 1.7.1 plus this repository's provenance and pinned build tooling.
 - `fix/unfairgva-apfs-20261126`: experimental fix retaining `unfairgva=4`;
   see `Manual/A51mR2-UnfairGVA.md` on that branch for scope and validation limits.

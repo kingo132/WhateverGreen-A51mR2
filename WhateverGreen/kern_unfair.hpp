@@ -62,6 +62,11 @@ private:
 	 */
 	mach_vm_address_t orgCsValidatePage {0};
 
+	bool verificationReady {false};
+	bool avcEnabled {false};
+	uint32_t avcHeaderVerified {0};
+	static void hashBytes(const uint8_t *bytes, size_t length, uint8_t *digest);
+
 	// Darwin 25 VNOP_VERIFY ABI; the older SDK does not declare this private API.
 	static int vnopVerify(vnode *vp, off_t offset, uint8_t *buf, size_t size,
 		size_t *blockSize, void **verifyContext, uint32_t flags, void *context, void *kind);
