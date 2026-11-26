@@ -61,6 +61,15 @@ private:
 	 * Original codesign page validation pointer.
 	 */
 	mach_vm_address_t orgCsValidatePage {0};
+
+	// Darwin 25 VNOP_VERIFY ABI; the older SDK does not declare this private API.
+	static int vnopVerify(vnode *vp, off_t offset, uint8_t *buf, size_t size,
+		size_t *blockSize, void **verifyContext, uint32_t flags, void *context, void *kind);
+	mach_vm_address_t orgVnopVerify {0};
+	// These private kernel symbols are resolved at runtime, not new KPI imports.
+	mach_vm_address_t sha256Init {0};
+	mach_vm_address_t sha256Update {0};
+	mach_vm_address_t sha256Final {0};
 };
 
 #endif /* kern_unfair_hpp */

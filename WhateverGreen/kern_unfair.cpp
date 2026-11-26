@@ -7,6 +7,8 @@
 
 #include "kern_unfair.hpp"
 #include "kern_weg.hpp"
+#include "kern_unfair_verify.hpp"
+#include <libkern/crypto/sha2.h>
 
 #include <IOKit/IOService.h>
 #include <Headers/plugin_start.hpp>
@@ -19,6 +21,41 @@
 #include <IOKit/IODeviceTreeSupport.h>
 
 UNFAIR *UNFAIR::callbackUNFAIR;
+
+namespace {
+UnfairVerify::ScratchPool verifyScratch;
+uint32_t verifyLogCount {0};
+}
+
+int UNFAIR::vnopVerify(vnode *vp, off_t offset, uint8_t *buf, size_t size,
+	size_t *blockSize, void **verifyContext, uint32_t flags, void *context, void *kind) {
+	auto original = [&](uint8_t *bytes) {
+		return FunctionCast(vnopVerify, callbackUNFAIR->orgVnopVerify)(vp, offset, bytes, size,
+			blockSize, verifyContext, flags, context, kind);
+	};
+	// Fast reject before vn_getpath. Only the decmpfs non-context data call
+	// observed in this kernel is supported, never a block-size query.
+	if (!vp || !buf || offset != static_cast<off_t>(UnfairVerify::BlockOffset) ||
+		size != UnfairVerify::BlockSize || !blockSize || verifyContext || flags || context || kind)
+		return original(buf);
+	char path[PATH_MAX];
+	int pathlen = sizeof(path);
+	if (vn_getpath(vp, path, &pathlen))
+		return original(buf);
+	auto hash = [](const uint8_t *bytes, size_t length, uint8_t *digest) {
+		SHA256_CTX ctx;
+		FunctionCast(SHA256_Init, callbackUNFAIR->sha256Init)(&ctx);
+		FunctionCast(SHA256_Update, callbackUNFAIR->sha256Update)(&ctx, bytes, length);
+		FunctionCast(SHA256_Final, callbackUNFAIR->sha256Final)(digest, &ctx);
+	};
+	bool usedCopy;
+	int result = UnfairVerify::verify(verifyScratch,
+		UnfairVerify::eligible(path, static_cast<uint64_t>(offset), size, flags, true),
+		buf, hash, original, usedCopy);
+	if (usedCopy && __atomic_fetch_add(&verifyLogCount, 1, __ATOMIC_RELAXED) < 8)
+		SYSLOG("unfair", "A51m verify-copy experiment: original verifier returned %d", result);
+	return result;
+}
 
 void UNFAIR::init() {
 	callbackUNFAIR = this;
@@ -87,6 +124,30 @@ void UNFAIR::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	}
 
 	DBGLOG("unfair", "activating with %d bitmask", unfairGva);
+
+	// Disabled unless explicitly selected for a future controlled test. This
+	// preserves bit 4's behavior; it is not a generic filesystem error bypass.
+	if (checkKernelArgument("-unfairgvaapfsfix")) {
+		if (unfairGva == UnfairCustomAppleGvaBoardId &&
+			getKernelVersion() == KernelVersion::Tahoe && getKernelMinorVersion() == 6) {
+			sha256Init = patcher.solveSymbol(KernelPatcher::KernelID, "_SHA256_Init");
+			patcher.clearError();
+			sha256Update = patcher.solveSymbol(KernelPatcher::KernelID, "_SHA256_Update");
+			patcher.clearError();
+			sha256Final = patcher.solveSymbol(KernelPatcher::KernelID, "_SHA256_Final");
+			patcher.clearError();
+			KernelPatcher::RouteRequest route("_VNOP_VERIFY", vnopVerify, orgVnopVerify);
+			if (sha256Init && sha256Update && sha256Final &&
+				patcher.routeMultipleLong(KernelPatcher::KernelID, &route, 1))
+				SYSLOG("unfair", "A51m verify-copy experiment armed (25G342 block fingerprint)");
+			else {
+				SYSLOG("unfair", "A51m verify-copy experiment unavailable; original behavior retained");
+				patcher.clearError();
+			}
+		} else {
+			SYSLOG("unfair", "A51m verify-copy experiment requires Darwin 25.6 and unfairgva=4");
+		}
+	}
 
 	if ((unfairGva & UnfairCustomAppleGvaBoardId) != 0) {
 		auto entry = IORegistryEntry::fromPath("/", gIODTPlane);
