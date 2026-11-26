@@ -64,6 +64,13 @@ private:
 
 	bool verificationReady {false};
 	bool avcEnabled {false};
+    bool drmRequested {false};
+    bool drmEnabled {false};
+    mach_vm_address_t orgDrmGetFeature {0};
+    uintptr_t drmSites[5] {};
+    uintptr_t drmLinkVtable {0};
+    static uint64_t drmGetFeature(void *link, uint32_t feature) __attribute__((noinline));
+    void processDrmKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	uint32_t avcHeaderVerified {0};
 	static void hashBytes(const uint8_t *bytes, size_t length, uint8_t *digest);
 

@@ -1,5 +1,5 @@
 > **A51m R2 derivative:** see [repository provenance and branch status](README-A51mR2.md).
-> Experimental changes are not a deployed or runtime-validated repair.
+> Builds may be staged in EFI; actual runtime acceptance is recorded separately.
 
 WhateverGreen
 =============

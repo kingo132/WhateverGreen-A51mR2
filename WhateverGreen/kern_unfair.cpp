@@ -9,6 +9,7 @@
 #include "kern_weg.hpp"
 #include "kern_unfair_verify.hpp"
 #include "kern_unfair_avc.hpp"
+#include "kern_unfair_drm.hpp"
 #include <libkern/crypto/sha2.h>
 
 #include <IOKit/IOService.h>
@@ -24,6 +25,9 @@
 UNFAIR *UNFAIR::callbackUNFAIR;
 
 namespace {
+static const char *drmFramebufferPaths[] { "/System/Library/Extensions/AMDRadeonX6000Framebuffer.kext/Contents/MacOS/AMDRadeonX6000Framebuffer" };
+static KernelPatcher::KextInfo drmFramebuffer { "com.apple.kext.AMDRadeonX6000Framebuffer", drmFramebufferPaths, 1, {}, {}, KernelPatcher::KextInfo::Unloaded };
+uint32_t drmLogCount {0};
 UnfairVerify::ScratchPool verifyScratch;
 uint32_t verifyLogCount {0};
 uint32_t avcPatchLogCount {0};
@@ -76,7 +80,17 @@ void UNFAIR::init() {
 	disableUnfair |= checkKernelArgument("-unfairoff");
 
 	if (disableUnfair)
-		return;
+        return;
+    if (checkKernelArgument("-unfairgvadrmfix")) {
+        // Own callback: registering this image must not enable RAD's optional
+        // legacy backlight hooks (applbkl=0 uses the separate backlight kext).
+        auto result = lilu.onKextLoad(&drmFramebuffer, 1,
+            [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+                static_cast<UNFAIR *>(user)->processDrmKext(patcher,index,address,size);
+            }, this);
+        drmRequested = result == LiluAPI::Error::NoError;
+        if (!drmRequested) SYSLOG("unfair", "A51m DRM callback unavailable; native policy retained");
+    }
 }
 
 void UNFAIR::deinit() {
@@ -193,6 +207,27 @@ void UNFAIR::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 			SYSLOG("unfair", "A51m AVC policy disabled: requires exact Dell 5700M, Darwin 25.6, unfairgva=4 and active verify-copy hook");
 	}
 
+    if (drmRequested) {
+        uint32_t vendor=0, device=0, subVendor=0, subDevice=0, builtin=0, legacyBacklight=0;
+        bool fixedPresent=true;
+        if (info->videoExternal.size() == 1) {
+            auto gpu=info->videoExternal[0].video;
+            WIOKit::getOSDataValue(gpu,"vendor-id",vendor);
+            WIOKit::getOSDataValue(gpu,"device-id",device);
+            WIOKit::getOSDataValue(gpu,"subsystem-vendor-id",subVendor);
+            WIOKit::getOSDataValue(gpu,"subsystem-id",subDevice);
+            WIOKit::getOSDataValue(gpu,"CFG_LINK_BUILT_IN_MAP",builtin);
+            fixedPresent=gpu->getProperty("CFG_LINK_FIXED_MAP") != nullptr;
+        }
+        // Require the explicit independent-backlight setup, not its default.
+        bool explicitBacklight=PE_parse_boot_argn("applbkl",&legacyBacklight,sizeof(legacyBacklight));
+        drmEnabled=verificationReady && unfairGva == 4 && builtin == 1 && !fixedPresent &&
+            explicitBacklight && legacyBacklight == 0 &&
+            getKernelVersion() == KernelVersion::Tahoe && getKernelMinorVersion() == 6 &&
+            UnfairAVC::deviceEligible(info->videoExternal.size(),vendor,device,subVendor,subDevice);
+        SYSLOG("unfair", "A51m DRM policy %s; exact framebuffer attestation still required", drmEnabled ? "eligible" : "disabled");
+    }
+
 	if ((unfairGva & UnfairCustomAppleGvaBoardId) != 0) {
 		auto entry = IORegistryEntry::fromPath("/", gIODTPlane);
 		if (entry) {
@@ -209,4 +244,53 @@ void UNFAIR::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1)) {
 		SYSLOG("unfair", "failed to route cs validation pages");
 	}
+}
+
+
+void UNFAIR::processDrmKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+    if (!drmEnabled || index != drmFramebuffer.loadIndex || orgDrmGetFeature) return;
+    if (!UnfairDRM::imageMatches(reinterpret_cast<const uint8_t *>(address), size)) {
+        SYSLOG("unfair", "A51m DRM framebuffer UUID mismatch; native policy retained");
+        return;
+    }
+    mach_vm_address_t functions[UnfairDRM::FunctionCount] {};
+    for (size_t i=0;i<UnfairDRM::FunctionCount;++i) {
+        const auto &fp=UnfairDRM::Functions[i];
+        functions[i]=patcher.solveSymbol(index,fp.symbol);
+        if (patcher.getError()!=KernelPatcher::Error::NoError || functions[i]<address ||
+            fp.size>size || functions[i]-address>size-fp.size ||
+            !UnfairDRM::functionMatches(reinterpret_cast<const uint8_t *>(functions[i]),fp.size,i,hashBytes)) {
+            patcher.clearError();
+            SYSLOG("unfair", "A51m DRM function %lu fingerprint mismatch; native policy retained", i);
+            return;
+        }
+    }
+    auto table=patcher.solveSymbol(index,UnfairDRM::LinkVtable);
+    if (!table || patcher.getError()!=KernelPatcher::Error::NoError) {
+        patcher.clearError(); return;
+    }
+    drmLinkVtable=table+2*sizeof(uintptr_t);
+    for (size_t i=0;i<UnfairDRM::CallerCount;++i) drmSites[i]=functions[i]+UnfairDRM::Functions[i].returnOffset;
+    KernelPatcher::RouteRequest request { UnfairDRM::Functions[UnfairDRM::FeatureIndex].symbol, drmGetFeature, orgDrmGetFeature };
+    if (!patcher.routeMultiple(index,&request,1,address,size)) {
+        patcher.clearError();
+        SYSLOG("unfair", "A51m DRM route failed; no global Fixed flag installed");
+        return;
+    }
+    SYSLOG("unfair", "A51m DRM scoped internal-link policy installed (5 callers); display and backlight policy unchanged");
+}
+
+uint64_t UNFAIR::drmGetFeature(void *link, uint32_t feature) {
+    auto self=callbackUNFAIR;
+    auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    auto original=FunctionCast(drmGetFeature,self->orgDrmGetFeature);
+    bool changed;
+    uint64_t result=UnfairDRM::getFeature(original,self->drmEnabled,self->drmLinkVtable,
+        self->drmSites,link,feature,caller,changed);
+    if (changed && __atomic_fetch_add(&drmLogCount,1,__ATOMIC_RELAXED)<10) {
+        size_t callerIndex=0;
+        while (callerIndex<UnfairDRM::CallerCount && caller!=self->drmSites[callerIndex]) ++callerIndex;
+        SYSLOG("unfair", "A51m DRM internal eDP fixed policy used only by HDCP caller %lu", callerIndex);
+    }
+    return result;
 }

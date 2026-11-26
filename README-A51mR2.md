@@ -19,6 +19,9 @@ continues to own that function.
 
 ## Branches and builds
 
+- `fix/internal-drm-policy-20261126`: scoped internal-display DRM policy on
+  top of the AVC repair; see `Manual/A51mR2-Internal-DRM.md`. Pre-reboot native
+  instruction tests pass; actual TV/boot/brightness/wake acceptance is pending.
 - `fix/amd-avc-limits-20261126`: device/version-scoped AVC capability extension;
   see `Manual/A51mR2-AVC-Fix.md` for the pre-reboot evidence and boot acceptance.
 - `main`: upstream 1.7.1 plus this repository's provenance and pinned build tooling.
