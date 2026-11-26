@@ -1,3 +1,6 @@
+> **A51m R2 derivative:** see [repository provenance and branch status](README-A51mR2.md).
+> Experimental changes are not a deployed or runtime-validated repair.
+
 WhateverGreen
 =============
 
