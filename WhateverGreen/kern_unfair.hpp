@@ -65,7 +65,10 @@ private:
 	bool verificationReady {false};
 	bool avcEnabled {false};
 	bool h264v2Enabled {false};
-	uint32_t h264v2HeaderVerified {0};
+	// Dynamic signature target state: 0 unknown, 1 being published, 2 ready.
+	uint32_t h264v2TargetReady {0};
+	uint64_t h264v2BlockOffset {0};
+	size_t h264v2OpcodeOffset {0};
     bool drmRequested {false};
     bool drmEnabled {false};
     mach_vm_address_t orgDrmGetFeature {0};

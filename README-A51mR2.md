@@ -19,9 +19,9 @@ continues to own that function.
 
 ## Branches and builds
 
-- `fix/amd-h264-structure-20261126`: experimental AMD H.264 structure-version
-  negotiation repair; see `Manual/A51mR2-H264-Structure.md`. Playback acceptance
-  after boot remains pending.
+- `fix/amd-h264-structure-20261126`: macOS 26-wide, address-independent AMD H.264
+  structure-version negotiation repair; see `Manual/A51mR2-H264-Structure.md`.
+  Playback acceptance after boot remains pending.
 
 - `fix/internal-drm-policy-20261126`: scoped internal-display DRM policy on
   top of the AVC repair; see `Manual/A51mR2-Internal-DRM.md`. Pre-reboot native

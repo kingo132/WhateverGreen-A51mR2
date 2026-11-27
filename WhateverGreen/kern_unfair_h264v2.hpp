@@ -1,88 +1,114 @@
-// Opt-in A51m R2 / 25G342 AMD H.264 parsed-structure compatibility policy. SPDX-License-Identifier: BSD-3-Clause
+// Opt-in A51m R2 AMD H.264 parsed-structure compatibility policy. SPDX-License-Identifier: BSD-3-Clause
 #ifndef kern_unfair_h264v2_hpp
 #define kern_unfair_h264v2_hpp
+
 #include "kern_unfair_verify.hpp"
 
 namespace UnfairH264V2 {
-static constexpr uint64_t HeaderOffset = 0x0C57C000;
-static constexpr uint64_t PageOffset = 0x0C57D000;
-static constexpr uint64_t BlockOffset = 0x0C57C000;
-static constexpr size_t PageSize = 4096;
-static constexpr size_t PagePatchOffset = 0x4DC;
-static constexpr size_t BlockPatchOffset = 0x14DC;
-static constexpr uint8_t DriverUUID[16] = {
-    0xcc,0x4f,0xcc,0x4c,0xc6,0x70,0x33,0x59,0xa6,0x82,0xbc,0xba,0xea,0x94,0x52,0x14
+static constexpr size_t FunctionSize = 73;
+static constexpr size_t OpcodeOffset = 8;
+static constexpr size_t InvalidOffset = static_cast<size_t>(-1);
+
+// Semantic signature of AVFQTX_GetMaxParsedStructureVersion. RIP-relative
+// displacements are masked so dyld-cache relayouts and minor OS updates do not
+// change the match. All opcodes, control flow and the native -1 error return
+// remain part of the signature.
+static constexpr uint8_t OriginalFunction[FunctionSize] = {
+    0x55,0x48,0x89,0xe5,0x53,0x50,0x89,0xf3,0xf6,0xd3,0x48,0x8d,0x3d,0,0,0,0,
+    0x48,0x8d,0x35,0,0,0,0,0xe8,0,0,0,0,0x80,0x3d,0,0,0,0,0xff,0x0f,0x95,
+    0xc0,0x20,0xd8,0x0f,0xb6,0xc0,0x8d,0x0c,0x45,0x02,0,0,0,0x80,0x3d,0,0,0,0,
+    0x00,0xb8,0xff,0xff,0xff,0xff,0x0f,0x44,0xc1,0x48,0x83,0xc4,0x08,0x5b,0x5d,0xc3
 };
-static constexpr uint8_t HeaderDigest[32] = {
-    0xed,0x5d,0x74,0x26,0xa6,0xda,0xb7,0xa8,0x06,0xe2,0xd0,0x66,0xa5,0xca,0xdb,0x1d,0xa0,0xce,0xa5,0xee,0x65,0x46,0xe6,0x36,0xd2,0x86,0xe4,0xf1,0xbe,0x8e,0xd9,0x05
+static constexpr uint8_t FunctionMask[FunctionSize] = {
+    1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,
+    1,1,1,0,0,0,0,1,0,0,0,0,1,1,0,0,0,
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1
 };
-static constexpr uint8_t PageDigest[32] = {
-    0xbf,0x14,0xaf,0x2e,0x8d,0x38,0x02,0xe6,0x57,0xf8,0x33,0xac,0xef,0xa7,0x21,0xe5,0x09,0xef,0xfb,0x1e,0xaa,0x63,0x3d,0x06,0x32,0xfa,0x16,0x3a,0x8e,0x2d,0xda,0x22
-};
-static constexpr uint8_t BlockDigest[32] = {
-    0x6b,0xe6,0x3f,0x9e,0x75,0x5b,0xc8,0xb4,0x8e,0x3b,0xd5,0x94,0x01,0xac,0xef,0xdb,0x50,0x69,0x01,0x98,0x03,0xfd,0x01,0x13,0x21,0x95,0xb6,0xe6,0x99,0xec,0x77,0xd6
-};
-// notb %bl -> xorb %bl,%bl in AVFQTX_GetMaxParsedStructureVersion.
-// Preserve the native error check and version-2 result. Do not change decoder
-// selection, content authorization, key handling or the downstream parser.
-static constexpr uint8_t Original[2] = {
-    0xf6,0xd3
-};
-static constexpr uint8_t Replacement[2] = {
-    0x30,0xdb
-};
+static constexpr uint8_t OriginalOpcode[2] = {0xf6,0xd3}; // notb %bl
+static constexpr uint8_t ReplacementOpcode[2] = {0x30,0xdb}; // xorb %bl,%bl
+
+inline bool pathEligible(const char *path) {
+    if (!path) return false;
+    static constexpr const char *paths[] = {
+        "/System/Library/dyld/dyld_shared_cache_x86_64",
+        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64"
+    };
+    for (auto prefix : paths) {
+        size_t length = strlen(prefix);
+        if (strncmp(path, prefix, length)) continue;
+        const char *suffix = path + length;
+        if (*suffix == 'h') ++suffix;
+        if (*suffix == '.') {
+            ++suffix;
+            if (*suffix < '0' || *suffix > '9') continue;
+            while (*suffix >= '0' && *suffix <= '9') ++suffix;
+        }
+        if (*suffix == '\0') return true;
+    }
+    return false;
+}
+
 inline bool deviceEligible(size_t externalCount, uint32_t vendor, uint32_t device,
     uint32_t subVendor, uint32_t subDevice) {
     return externalCount == 1 && vendor == 0x1002 && device == 0x731f &&
         subVendor == 0x1028 && subDevice == 0x099d;
 }
-inline bool pathEligible(const char *path) {
-    return path && (!strcmp(path, "/System/Library/dyld/dyld_shared_cache_x86_64h.02") ||
-        !strcmp(path, "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h.02"));
+
+inline bool functionMatches(const uint8_t *bytes, bool replacement) {
+    if (!bytes) return false;
+    for (size_t i = 0; i < FunctionSize; ++i) {
+        if (i == OpcodeOffset || i == OpcodeOffset + 1) continue;
+        if (FunctionMask[i] && bytes[i] != OriginalFunction[i]) return false;
+    }
+    return !memcmp(bytes + OpcodeOffset,
+        replacement ? ReplacementOpcode : OriginalOpcode, sizeof(OriginalOpcode));
 }
-template <typename Hash>
-bool digestMatches(const uint8_t *data, size_t size, const uint8_t *expected, Hash hash) {
-    uint8_t digest[32];
-    hash(data, size, digest);
-    return !memcmp(digest, expected, sizeof(digest));
+
+inline size_t findUnique(const uint8_t *bytes, size_t size, bool replacement) {
+    if (!bytes || size < FunctionSize) return InvalidOffset;
+    size_t found = InvalidOffset;
+    for (size_t i = 0; i <= size - FunctionSize; ++i) {
+        if (bytes[i] != OriginalFunction[0] || bytes[i+1] != OriginalFunction[1]) continue;
+        if (functionMatches(bytes + i, replacement)) {
+            if (found != InvalidOffset) return InvalidOffset;
+            found = i;
+        }
+    }
+    return found;
 }
-template <typename Hash>
-bool attestHeader(const char *path, uint64_t offset, const uint8_t *page, size_t size, Hash hash) {
-    return pathEligible(path) && offset == HeaderOffset && page && size == PageSize &&
-        !memcmp(page + 0xA48, DriverUUID, sizeof(DriverUUID)) &&
-        digestMatches(page, size, HeaderDigest, hash);
-}
-template <typename Hash>
-bool patchPage(bool enabled, bool headerVerified, bool codeSignatureValid, const char *path,
-    uint64_t offset, uint8_t *page, size_t size, Hash hash) {
-    if (!enabled || !headerVerified || !codeSignatureValid || !pathEligible(path) ||
-        offset != PageOffset || !page || size != PageSize ||
-        memcmp(page + PagePatchOffset, Original, sizeof(Original)) ||
-        !digestMatches(page, size, PageDigest, hash))
-        return false;
-    // Exact two-byte compatibility edit after whole-page attestation.
-    memcpy(page + PagePatchOffset, Replacement, sizeof(Replacement));
+
+inline bool patchPage(uint8_t *page, size_t size, size_t &opcodeOffset) {
+    opcodeOffset = InvalidOffset;
+    size_t functionOffset = findUnique(page, size, false);
+    if (functionOffset == InvalidOffset) return false;
+    opcodeOffset = functionOffset + OpcodeOffset;
+    memcpy(page + opcodeOffset, ReplacementOpcode, sizeof(ReplacementOpcode));
     return true;
 }
-inline bool eligible(const char *path, uint64_t offset, size_t size, uint32_t flags, bool simpleContext) {
-    return pathEligible(path) && offset == BlockOffset && size == UnfairVerify::BlockSize &&
-        flags == 0 && simpleContext;
+
+inline bool normalize(const uint8_t *input, uint8_t *scratch, size_t size,
+    size_t opcodeOffset) {
+    if (!input || !scratch || size != UnfairVerify::BlockSize ||
+        opcodeOffset < OpcodeOffset || opcodeOffset + sizeof(ReplacementOpcode) > size)
+        return false;
+    size_t functionOffset = opcodeOffset - OpcodeOffset;
+    if (functionOffset + FunctionSize > size ||
+        !functionMatches(input + functionOffset, true)) return false;
+    memcpy(scratch, input, size);
+    memcpy(scratch + opcodeOffset, OriginalOpcode, sizeof(OriginalOpcode));
+    return true;
 }
-template <typename Hash>
-bool normalize(const uint8_t *input, uint8_t *scratch, Hash hash) {
-    memcpy(scratch, input, UnfairVerify::BlockSize);
-    if (memcmp(scratch + BlockPatchOffset, Replacement, sizeof(Replacement))) return false;
-    memcpy(scratch + BlockPatchOffset, Original, sizeof(Original));
-    return digestMatches(scratch, UnfairVerify::BlockSize, BlockDigest, hash);
-}
-template <typename Hash, typename OriginalVerifier>
-int verify(UnfairVerify::ScratchPool &pool, bool inScope, uint8_t *input, Hash hash,
-    OriginalVerifier original, bool &usedCopy) {
+
+template <typename OriginalVerifier>
+int verify(UnfairVerify::ScratchPool &pool, bool inScope, uint8_t *input,
+    size_t opcodeOffset, OriginalVerifier original, bool &usedCopy) {
     usedCopy = false;
     if (!inScope || !input) return original(input);
     auto slot = pool.acquire();
     if (!slot) return original(input);
-    if (!normalize(input, slot->bytes, hash)) {
+    if (!normalize(input, slot->bytes, UnfairVerify::BlockSize, opcodeOffset)) {
         pool.release(slot);
         return original(input);
     }

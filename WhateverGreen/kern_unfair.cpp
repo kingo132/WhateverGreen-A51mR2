@@ -50,12 +50,16 @@ int UNFAIR::vnopVerify(vnode *vp, off_t offset, uint8_t *buf, size_t size,
 		return FunctionCast(vnopVerify, callbackUNFAIR->orgVnopVerify)(vp, offset, bytes, size,
 			blockSize, verifyContext, flags, context, kind);
 	};
+	bool h264v2Scope = callbackUNFAIR->h264v2Enabled &&
+		__atomic_load_n(&callbackUNFAIR->h264v2TargetReady, __ATOMIC_ACQUIRE) == 2 &&
+		offset >= 0 && static_cast<uint64_t>(offset) ==
+			__atomic_load_n(&callbackUNFAIR->h264v2BlockOffset, __ATOMIC_RELAXED);
 	// Fast reject before vn_getpath. Only the decmpfs non-context data call
 	// observed in this kernel is supported, never a block-size query.
 	if (!vp || !buf ||
 		(offset != static_cast<off_t>(UnfairVerify::BlockOffset) &&
 		 !(callbackUNFAIR->avcEnabled && offset == static_cast<off_t>(UnfairAVC::BlockOffset)) &&
-		 !(callbackUNFAIR->h264v2Enabled && offset == static_cast<off_t>(UnfairH264V2::BlockOffset))) ||
+		 !h264v2Scope) ||
 		size != UnfairVerify::BlockSize || !blockSize || verifyContext || flags || context || kind)
 		return original(buf);
 	char path[PATH_MAX];
@@ -63,8 +67,9 @@ int UNFAIR::vnopVerify(vnode *vp, off_t offset, uint8_t *buf, size_t size,
 	if (vn_getpath(vp, path, &pathlen))
 		return original(buf);
 	bool usedCopy;
-    if (callbackUNFAIR->h264v2Enabled && UnfairH264V2::eligible(path, static_cast<uint64_t>(offset), size, flags, true)) {
-        int result = UnfairH264V2::verify(verifyScratch, true, buf, hashBytes, original, usedCopy);
+    if (h264v2Scope && UnfairH264V2::pathEligible(path)) {
+		size_t opcodeOffset = __atomic_load_n(&callbackUNFAIR->h264v2OpcodeOffset, __ATOMIC_RELAXED);
+        int result = UnfairH264V2::verify(verifyScratch, true, buf, opcodeOffset, original, usedCopy);
         if (usedCopy && __atomic_fetch_add(&h264v2VerifyLogCount, 1, __ATOMIC_RELAXED) < 8)
             SYSLOG("unfair", "A51m H264 v2 verification copy: original verifier returned %d", result);
         return result;
@@ -113,17 +118,54 @@ void UNFAIR::csValidatePage(vnode *vp, memory_object_t pager, memory_object_offs
 	char path[PATH_MAX];
 	int pathlen = PATH_MAX;
 	if (vn_getpath(vp, path, &pathlen) == 0) {
-        if (callbackUNFAIR->h264v2Enabled && validated_p && *validated_p && tainted_p && !*tainted_p) {
-            if (UnfairH264V2::attestHeader(path, page_offset, static_cast<const uint8_t *>(data), PAGE_SIZE, hashBytes)) {
-                if (__atomic_exchange_n(&callbackUNFAIR->h264v2HeaderVerified, 1, __ATOMIC_RELEASE) == 0)
-                    SYSLOG("unfair", "A51m H264 v2 AppleGVA header fingerprint verified");
-            }
-            if (UnfairH264V2::patchPage(true,
-                __atomic_load_n(&callbackUNFAIR->h264v2HeaderVerified, __ATOMIC_ACQUIRE) != 0,
-                true, path, page_offset, static_cast<uint8_t *>(const_cast<void *>(data)), PAGE_SIZE, hashBytes) &&
-                __atomic_fetch_add(&h264v2PatchLogCount, 1, __ATOMIC_RELAXED) < 8)
-                SYSLOG("unfair", "A51m H264 parsed-structure v2 compatibility applied");
-        }
+		if (callbackUNFAIR->h264v2Enabled && validated_p && *validated_p && tainted_p && !*tainted_p &&
+			UnfairH264V2::pathEligible(path)) {
+			auto bytes = static_cast<uint8_t *>(const_cast<void *>(data));
+			size_t functionOffset = UnfairH264V2::InvalidOffset;
+			uint32_t targetState = __atomic_load_n(&callbackUNFAIR->h264v2TargetReady, __ATOMIC_ACQUIRE);
+			if (targetState == 2) {
+				uint64_t blockOffset = __atomic_load_n(&callbackUNFAIR->h264v2BlockOffset, __ATOMIC_RELAXED);
+				size_t opcodeOffset = __atomic_load_n(&callbackUNFAIR->h264v2OpcodeOffset, __ATOMIC_RELAXED);
+				uint64_t targetPage = blockOffset + (opcodeOffset / PAGE_SIZE) * PAGE_SIZE;
+				size_t pageOpcodeOffset = opcodeOffset % PAGE_SIZE;
+				if (static_cast<uint64_t>(page_offset) == targetPage &&
+					pageOpcodeOffset >= UnfairH264V2::OpcodeOffset)
+					functionOffset = pageOpcodeOffset - UnfairH264V2::OpcodeOffset;
+			} else if (targetState == 0) {
+				functionOffset = UnfairH264V2::findUnique(bytes, PAGE_SIZE, false);
+			}
+			if (functionOffset != UnfairH264V2::InvalidOffset &&
+				functionOffset + UnfairH264V2::FunctionSize <= PAGE_SIZE &&
+				UnfairH264V2::functionMatches(bytes + functionOffset, false)) {
+				uint64_t blockOffset = static_cast<uint64_t>(page_offset) &
+					~static_cast<uint64_t>(UnfairVerify::BlockSize - 1);
+				size_t opcodeOffset = static_cast<size_t>(page_offset - blockOffset) +
+					functionOffset + UnfairH264V2::OpcodeOffset;
+				uint32_t state = __atomic_load_n(&callbackUNFAIR->h264v2TargetReady, __ATOMIC_ACQUIRE);
+				if (state == 0) {
+					uint32_t expected = 0;
+					if (__atomic_compare_exchange_n(&callbackUNFAIR->h264v2TargetReady, &expected, 1,
+						false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+						__atomic_store_n(&callbackUNFAIR->h264v2BlockOffset, blockOffset, __ATOMIC_RELAXED);
+						__atomic_store_n(&callbackUNFAIR->h264v2OpcodeOffset, opcodeOffset, __ATOMIC_RELAXED);
+						__atomic_store_n(&callbackUNFAIR->h264v2TargetReady, 2, __ATOMIC_RELEASE);
+						state = 2;
+					} else {
+						state = expected;
+					}
+				}
+				if (state == 2 && blockOffset == __atomic_load_n(&callbackUNFAIR->h264v2BlockOffset, __ATOMIC_RELAXED) &&
+					opcodeOffset == __atomic_load_n(&callbackUNFAIR->h264v2OpcodeOffset, __ATOMIC_RELAXED)) {
+					memcpy(bytes + functionOffset + UnfairH264V2::OpcodeOffset,
+						UnfairH264V2::ReplacementOpcode, sizeof(UnfairH264V2::ReplacementOpcode));
+					if (__atomic_fetch_add(&h264v2PatchLogCount, 1, __ATOMIC_RELAXED) < 8)
+						SYSLOG("unfair", "A51m H264 v2 semantic signature applied at dynamic cache offset 0x%llx",
+							static_cast<unsigned long long>(page_offset + functionOffset));
+				} else if (state == 2) {
+					SYSLOG("unfair", "A51m H264 v2 duplicate semantic signature rejected; native behavior retained");
+				}
+			}
+		}
 		// The new AVC policy is enabled only after the exact-copy verifier is
 		// installed. Header and data pages each need an independent fingerprint.
 		if (callbackUNFAIR->avcEnabled && validated_p && *validated_p && tainted_p && !*tainted_p) {
@@ -189,7 +231,7 @@ void UNFAIR::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	// preserves bit 4's behavior; it is not a generic filesystem error bypass.
 	if (checkKernelArgument("-unfairgvaapfsfix")) {
 		if (unfairGva == UnfairCustomAppleGvaBoardId &&
-			getKernelVersion() == KernelVersion::Tahoe && getKernelMinorVersion() == 6) {
+			getKernelVersion() == KernelVersion::Tahoe) {
 			sha256Init = patcher.solveSymbol(KernelPatcher::KernelID, "_SHA256_Init");
 			patcher.clearError();
 			sha256Update = patcher.solveSymbol(KernelPatcher::KernelID, "_SHA256_Update");
@@ -200,13 +242,13 @@ void UNFAIR::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 			if (sha256Init && sha256Update && sha256Final &&
 				patcher.routeMultipleLong(KernelPatcher::KernelID, &route, 1)) {
 				verificationReady = true;
-				SYSLOG("unfair", "A51m verify-copy experiment armed (25G342 block fingerprint)");
+				SYSLOG("unfair", "A51m verify-copy support armed for macOS 26 dynamic signatures");
 			} else {
 				SYSLOG("unfair", "A51m verify-copy experiment unavailable; original behavior retained");
 				patcher.clearError();
 			}
 		} else {
-			SYSLOG("unfair", "A51m verify-copy experiment requires Darwin 25.6 and unfairgva=4");
+			SYSLOG("unfair", "A51m verify-copy support requires macOS 26 and unfairgva=4");
 		}
 	}
 
@@ -239,9 +281,10 @@ void UNFAIR::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
         }
         if (info->videoBuiltin) WIOKit::getOSDataValue(info->videoBuiltin,"vendor-id",intelVendor);
         h264v2Enabled=verificationReady && unfairGva == 4 && intelVendor == 0x8086 &&
-            getKernelVersion() == KernelVersion::Tahoe && getKernelMinorVersion() == 6 &&
+			getKernelVersion() == KernelVersion::Tahoe &&
             UnfairH264V2::deviceEligible(info->videoExternal.size(),vendor,device,subVendor,subDevice);
-        SYSLOG("unfair", "A51m H264 v2 policy %s; exact AppleGVA attestation still required", h264v2Enabled ? "eligible" : "disabled");
+        SYSLOG("unfair", "A51m H264 v2 policy %s; masked AppleGVA function signature required at runtime",
+			h264v2Enabled ? "eligible for all macOS 26 minors" : "disabled");
     }
 
     if (drmRequested) {
